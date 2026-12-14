@@ -10,11 +10,18 @@
 #include <zmk/behavior.h>
 #include <zephyr/settings/settings.h>
 
+#include <behavior_sensor_attr_cycle.h>
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 #define MAX_SETTINGS_LENGTH 16
 #define SETTINGS_PREFIX "attr_cycle"
+
+// A keymap binding has one cell, the number of steps to move, and leaves
+// param2 at zero. The central rewrites it before anything runs: param1
+// becomes the index to select and param2 this marker.
+#define PARAM2_ABSOLUTE_INDEX 1
 
 struct behavior_sensor_attr_cycle_config {
     const struct device *sensor_device;
@@ -111,6 +118,45 @@ static int behavior_sensor_attr_cycle_init(const struct device *dev) {
     return 0;
 };
 
+// param1 is unsigned, so a "previous" binding of -1 arrives as 0xFFFFFFFF.
+// Reading it back as signed and correcting a negative remainder keeps
+// cycling symmetric; the original expression only worked going forwards.
+static uint8_t index_after_step(uint8_t index, uint32_t param1, uint8_t length) {
+    const int32_t step = (int32_t)param1;
+    int32_t next = ((int32_t)index + step) % (int32_t)length;
+    if (next < 0) {
+        next += length;
+    }
+    return (uint8_t)next;
+}
+
+int32_t zmk_behavior_sensor_attr_cycle_value(const struct device *dev) {
+    const struct behavior_sensor_attr_cycle_data *data = dev->data;
+    const struct behavior_sensor_attr_cycle_config *config = dev->config;
+
+    return config->values[data->state.index];
+}
+
+// Runs on the central only, before the binding is run there and sent to the
+// peripherals. It turns "move this many steps" into "select this index", so
+// every part ends up on the value the central chose.
+//
+// Sending the step itself let the parts drift: each one applied it to an
+// index of its own, and a part that restarted alone, or was out of reach for
+// one key press, stayed out of step for good. Now the next press puts it
+// right again.
+static int on_keymap_binding_convert_central_state_dependent_params(
+    struct zmk_behavior_binding *binding, struct zmk_behavior_binding_event event) {
+    const struct device *dev = zmk_behavior_get_binding(binding->behavior_dev);
+    const struct behavior_sensor_attr_cycle_data *data = dev->data;
+    const struct behavior_sensor_attr_cycle_config *config = dev->config;
+
+    binding->param1 = index_after_step(data->state.index, binding->param1, config->length);
+    binding->param2 = PARAM2_ABSOLUTE_INDEX;
+
+    return 0;
+}
+
 static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
                                      struct zmk_behavior_binding_event event) {
     const struct device *dev = zmk_behavior_get_binding(binding->behavior_dev);
@@ -118,16 +164,17 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
     const struct behavior_sensor_attr_cycle_config *config = dev->config;
 
     // Update the index, then send the new value to the sensor.
-    //
-    // param1 is unsigned, so a "previous" binding of -1 arrives as 0xFFFFFFFF.
-    // Reading it back as signed and correcting a negative remainder keeps
-    // cycling symmetric; the original expression only worked going forwards.
-    const int32_t step = (int32_t)binding->param1;
-    int32_t index = ((int32_t)data->state.index + step) % (int32_t)config->length;
-    if (index < 0) {
-        index += config->length;
+    if (binding->param2 == PARAM2_ABSOLUTE_INDEX) {
+        // The parts are built from one devicetree, so the lists match; the
+        // check is against a part running some other firmware.
+        if (binding->param1 >= config->length) {
+            LOG_ERR("Index %u is past the end of values", binding->param1);
+            return -EINVAL;
+        }
+        data->state.index = (uint8_t)binding->param1;
+    } else {
+        data->state.index = index_after_step(data->state.index, binding->param1, config->length);
     }
-    data->state.index = (uint8_t)index;
 
     // With GLOBAL locality this runs on every part of a split, but only the
     // one holding the sensor has a device to talk to. The others still track
@@ -156,6 +203,8 @@ static int on_keymap_binding_released(struct zmk_behavior_binding *binding,
 
 static const struct behavior_driver_api behavior_sensor_attr_cycle_driver_api = {
     .locality = BEHAVIOR_LOCALITY_GLOBAL,
+    .binding_convert_central_state_dependent_params =
+        on_keymap_binding_convert_central_state_dependent_params,
     .binding_pressed = on_keymap_binding_pressed,
     .binding_released = on_keymap_binding_released,
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)

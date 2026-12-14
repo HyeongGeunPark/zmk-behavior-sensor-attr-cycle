@@ -15,6 +15,16 @@ change it live on the other.
   was required and builds without the sensor did not link.
 - Backwards cycling works. `param1` is unsigned, so a "previous" binding of -1
   arrived as 0xFFFFFFFF and the index only ever moved forwards.
+- The central decides the value. It turns the step in the keymap into the
+  index to select before the binding runs anywhere, so every part lands on the
+  same one. When the step itself was sent, each part applied it to its own
+  index, and a part that restarted alone or missed a key press stayed out of
+  step for good; now the next key press puts it right. All parts need this
+  firmware: an older one reads the index as a number of steps.
+- `zmk_behavior_sensor_attr_cycle_value()` in `behavior_sensor_attr_cycle.h`
+  returns the selected value, for code elsewhere that has to follow it. On a
+  part without the sensor that is what the part last asked for, not a reading
+  from the sensor.
 
 ## Features
 
